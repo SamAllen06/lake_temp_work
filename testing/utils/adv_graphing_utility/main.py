@@ -7,7 +7,6 @@ from graph_data import AxisInfo, FixedDimension, GraphData
 import dataset_operations as ds_op
 from pathlib import Path
 import argparse
-import math
 
 dim_index_dict = {
     'sample_index': 0,
@@ -107,38 +106,9 @@ def read_path() -> list:
     second_fixed_dim_index_unused = args.indices_2 != [-1]
 
     with Dataset(Path(args.netcdf4_output), "r", "NETCDF4") as dataset:
+        if len(dataset.dimensions['sample_index']) < 2:
+            parser.error("dataset must have more than one sample")
         dim_string_dict = {args.x_axis: 'X axis', args.y_axis: 'Y axis', args.fixed_1: 'first fixed dimension'}
-        #validate that the constants that change are proportional to each other
-        interp_list = []
-        for var in dataset.variables:
-            if dataset[var].variable_type=="constant":
-                keepGoing = True
-                val = 0
-                limit = len(dataset[var])
-                add_to_interp_list = False
-                while(keepGoing):
-                    if dataset[var][val] != dataset[var][val+1]:
-                        add_to_interp_list = True
-                        keepGoing = False
-                    if val+1 == limit-1:
-                        keepGoing = False
-                    val += 1
-                if add_to_interp_list:
-                    interp_list.append(dataset[var].name)
-        lengths = []
-        for var in interp_list:
-            values = list(dataset[var])
-            length = len(values)
-            lengths.append(length)
-            first, last = values[0], values[-1]
-            step = (last-first)/(length-1)
-            #scale tolerance to numbers, so it works with really small and large numbers
-            scale = max(abs(first), abs(last), abs(last-first)) or 1.0
-            tolerance = 1e-9*scale
-            if not all(math.isclose(x, first+i*step, rel_tol=0, abs_tol=tolerance) for i, x in enumerate(values)):
-                parser.error(f'values for {var} were not created using order sampling')
-        if not len(set(lengths)) == 1:
-            parser.error(f'constant values did not come from a single line order')
         # validate output var arguments
         for arg_var in args.output_vars:
             if arg_var != 'all_changed':
@@ -158,6 +128,7 @@ def read_path() -> list:
                 if not is_index_assignment_valid(args.indices_1, upper_bound):
                     parser.error(f'index ({args.indices_1[0]}) assigned to fixed_1 ({args.fixed_1}) for output variable ({arg_var}) is outside the boundaries for that dimension (0-{upper_bound-1})')
                 if len(dataset[arg_var].shape) == 4:
+                    upper_bound = dataset[arg_var].shape[dim_index_dict[args.fixed_2]]
                     if not is_index_assignment_valid(args.indices_2, upper_bound):
                         parser.error(f'index ({args.indices_2[0]}) assigned to fixed_2 ({args.fixed_2}) for output variable ({arg_var}) is outside the boundaries for that dimension (0-{upper_bound-1})')
                     second_fixed_dim_index_unused = False
@@ -183,6 +154,11 @@ def read_path() -> list:
     if second_fixed_dim_index_unused:
         parser.error(f'Value given to 2nd fixed dimension index but no variables require a 2nd fixed dimension')
 
+    #validate changed_model_constants
+    try: changed_model_consts = ds_op.get_changed_model_consts(args.netcdf4_output)
+    except ds_op.SamplingValidationError as e:
+        parser.error(str(e))
+
     return [Paths(
         Path(args.netcdf4_output),
         Path(args.change_detection_outputs),
@@ -193,17 +169,17 @@ def read_path() -> list:
         str(args.fixed_1),
         str(args.fixed_2)
     ), Indexing_Args(
-        list(args.indices_1),
-        list(args.indices_2)
+        list(dict.fromkeys(args.indices_1)),
+        list(dict.fromkeys(args.indices_2))
     ), Perspective_Args(
-        list(args.elevation),
-        list(args.azimuth),
-        list(args.roll)
+        list(dict.fromkeys(args.elevation)),
+        list(dict.fromkeys(args.azimuth)),
+        list(dict.fromkeys(args.roll))
     ), Misc_Args(
-        list(args.output_vars),
+        list(dict.fromkeys(args.output_vars)),
         bool(args.preview),
         bool(args.confirm)
-    )]
+    ), changed_model_consts]
 
 
 def convert_size(size) -> tuple[float, str]:
@@ -223,7 +199,7 @@ def convert_size(size) -> tuple[float, str]:
 
 def convert_time(time) -> tuple[float, str]:
     if time >= 60:
-        time /= 60
+        time /= 60;
         time_unit = "minutes"
     else:
         time_unit = "seconds"
@@ -255,16 +231,23 @@ def is_user_confirmed(
     size, size_unit = convert_size(graph_num*space_per_graph)
     time_per_graph = 0.0878348 #seconds
     time, time_unit = convert_time(graph_num*time_per_graph)
-    confirmation = input("Your current presets will save %i graphs. This will be an estimated %.2f %s and take approximately %.2f %s. If you would like to continue, enter y or yes: " % (graph_num, size, size_unit, time, time_unit))
+    confirmation = input("Your current presets will save %i graphs. This will be an estimated %.2f %s and take approximately %.2f %s. This assumes none of the graphs contain only masked data. Such graphs will be skipped. If you would like to continue, enter y or yes: " % (graph_num, size, size_unit, time, time_unit))
     if confirmation == 'y' or confirmation == 'yes':
         return True
     else:
         return False
 
+def format_mapped_dim_name(fixed_name: str):
+    if isinstance(fixed_name, dict):
+        mapped_dim_name = "("
+        for key, value in fixed_name.items():
+            mapped_dim_name += f'{key} = {value}, '
+        return mapped_dim_name[0:-2]+')'
+    else:
+        return str(fixed_name)
 
 def main() -> None:
-    paths, dim_args, indexing_args, perspective_args, misc_args = read_path()
-
+    paths, dim_args, indexing_args, perspective_args, misc_args, changed_model_consts = read_path()
     if not paths.graphing_output_dir.exists():
         paths.graphing_output_dir.mkdir(parents=True)
 
@@ -275,8 +258,6 @@ def main() -> None:
         output_vars.remove('all_changed')
     else:
         output_vars = misc_args.output_vars
-
-    changed_model_consts = ds_op.get_changed_model_consts(paths.netcdf4_output)
 
     if misc_args.confirm:
         do_graphing_loop = False
@@ -290,7 +271,7 @@ def main() -> None:
             for output_var in output_vars:
                 dim_name_dict = {
                     'sample_index': changed_model_consts,
-                    'time': f"{ds['dtime_mod'][0]} s/timestep" if 'dtime_mod' not in changed_model_consts.keys() else "{value of dtime_mod} s/timestep",
+                    'time': f"{ds['dtime_mod'][0]} seconds per timestep" if 'dtime_mod' not in changed_model_consts.keys() else "{value of dtime_mod} seconds per timestep",
                     'layer': ds[output_var].dimensions[-2] if len(ds[output_var].dimensions)==4 else None,
                     'subgrid_level': ds[output_var].dimensions[-1]
                 }
@@ -316,24 +297,26 @@ def main() -> None:
                     indices_2 = None
 
                 for index_1 in indices_1:
-                    #TODO come up with better formatting for FixedDimension.mapped_dim_name
-                    fixed_dat1 = FixedDimension(dim_args.fixed_1, np.array(index_1), str(fixed_1_name))
+                    fixed_dat1 = FixedDimension(dim_args.fixed_1, np.array(index_1), format_mapped_dim_name(fixed_1_name) )
                     for elevation in perspective_args.elevation:
                         for azimuth in perspective_args.azimuth:
                             for roll in perspective_args.roll:
                                 
                                 # graph all the model constants and fixed dims for each output var
                                 if indices_2 is None:
-                                    dat = GraphData(output_var, x_dat, y_dat, [fixed_dat1])                                    
+                                    dat = GraphData(output_var, x_dat, y_dat, [fixed_dat1])    
+                                    skipped_file = paths.graphing_output_dir.joinpath(dat.var_name, "masked_not_graphed.txt")
                                     dir_path = paths.graphing_output_dir.joinpath(dat.var_name, fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value))
-                                    graphing.graph(dir_path, ds, dat, elevation, azimuth, roll, misc_args.preview)
+                                    location_if_skipped = fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value)
+                                    graphing.graph(dir_path, skipped_file, location_if_skipped, ds, dat, elevation, azimuth, roll, misc_args.preview)
                                 else:
                                     for index_2 in indices_2:
-                                        #TODO come up with better formatting for FixedDimension.mapped_dim_name
-                                        fixed_dat2 = FixedDimension(dim_args.fixed_2, np.array(index_2), str(fixed_2_name))
+                                        fixed_dat2 = FixedDimension(dim_args.fixed_2, np.array(index_2), format_mapped_dim_name(fixed_2_name))
                                         dat = GraphData(output_var, x_dat, y_dat, [fixed_dat1, fixed_dat2])
+                                        skipped_file = paths.graphing_output_dir.joinpath(dat.var_name, "masked_not_graphed.txt")
                                         dir_path = paths.graphing_output_dir.joinpath(dat.var_name, fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value), fixed_dat2.mapped_dim_name+' '+str(fixed_dat2.value))
-                                        graphing.graph(dir_path, ds, dat, elevation, azimuth, roll, misc_args.preview)    
+                                        location_if_skipped = fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value)+', '+fixed_dat2.mapped_dim_name+' '+str(fixed_dat2.value)
+                                        graphing.graph(dir_path, skipped_file, location_if_skipped, ds, dat, elevation, azimuth, roll, misc_args.preview)    
 
 
 if __name__ == "__main__":

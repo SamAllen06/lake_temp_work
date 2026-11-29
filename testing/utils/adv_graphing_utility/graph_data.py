@@ -7,7 +7,7 @@ import numpy.typing as npt
 class AxisInfo:
     dim_name: str
     dim_range: range
-    mapped_var_name: str | None = None
+    mapped_var_name: str | dict | None = None
 
 
 @dataclass
