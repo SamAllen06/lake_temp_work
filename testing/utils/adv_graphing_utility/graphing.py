@@ -10,6 +10,7 @@ import numpy.typing as npt
 
 from graph_data import AxisInfo, GraphData
 from pathlib import Path
+from matplotlib.ticker import MaxNLocator
 
 
 def graph(
@@ -51,6 +52,8 @@ def graph(
     ax.plot_wireframe(x_data, y_data, z_data, rstride=1, cstride=1) # <- suggested after fixing step being dropped
     ax.set_xlabel(x_axis_name)
     ax.set_ylabel(y_axis_name)
+    for axis in (ax.xaxis, ax.yaxis):
+        axis.set_major_locator(MaxNLocator(integer=True, steps=[1, 2, 5, 10]))
     fig.canvas.draw() # the multiplier text is only computed at draw time
     offset = ax.zaxis.get_offset_text().get_text()
     ax.zaxis.get_offset_text().set_visible(False)
