@@ -5,6 +5,7 @@ from collections import namedtuple
 import graphing as graphing
 from graph_data import AxisInfo, FixedDimension, GraphData
 import dataset_operations as ds_op
+from change_source import AnalysisOutputError, ChangeDetectionSource, DifferencesSource
 from pathlib import Path
 import argparse
 
@@ -52,7 +53,7 @@ def is_dim_assignment_valid(
 def read_path() -> list:
     axis_options = ['sample_index', 'time', 'subgrid_level', 'layer']
 
-    Paths = namedtuple("Paths", ["netcdf4_output", "change_detection_outputs", "graphing_output_dir"])
+    Paths = namedtuple("Paths", ["netcdf4_output", "analysis_output", "graphing_output_dir"])
     Dim_Args = namedtuple("Dim_Args", ["x_axis", "y_axis", "fixed_1", "fixed_2"])
     Indexing_Args = namedtuple("Indexing_Args", ["indices_1", "indices_2"])
     Perspective_Args = namedtuple("Perspective_Args", ["elevation", "azimuth", "roll"])
@@ -61,7 +62,7 @@ def read_path() -> list:
 
     parser = argparse.ArgumentParser(prog="adv_graphing_utility", description="Visualizes the effects of model constants on model outputs using 3D graphs", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('netcdf4_output', help='the path to the NetCDF file produced by the NetCDF4 Output Analysis Plugin')
-    parser.add_argument('change_detection_outputs', help='the path to the "outputs.txt" file produced by the Change Detection Analysis Plugin')
+    parser.add_argument('analysis_output', help='either the "outputs.txt" file produced by the Change Detection Analysis Plugin (graphs every index of the fixed dimensions), or the folder produced by the Differences Analysis Plugin for the same sample group, holding one numbered folder per sample (graphs only the fixed-dimension indices where an output differs from the reference)')
     parser.add_argument('graphing_output_dir', help='the directory in which to save all graphing output')
 
     dimensions = parser.add_argument_group(title='dimension arguments', description='optional arguments for assigning dimensions to the x- and y-axes and which to hold fixed')
@@ -100,16 +101,28 @@ def read_path() -> list:
 
     if not Path(args.netcdf4_output).exists():
         parser.error(f"{args.netcdf4_output} is not a valid path")
-    if not Path(args.change_detection_outputs).exists():
-        parser.error(f"{args.change_detection_outputs} is not a valid path")
+    analysis_output = Path(args.analysis_output)
+    if not analysis_output.exists():
+        parser.error(f"{args.analysis_output} is not a valid path")
 
     second_fixed_dim_index_unused = args.indices_2 != [-1]
 
     with Dataset(Path(args.netcdf4_output), "r", "NETCDF4") as dataset:
         if len(dataset.dimensions['sample_index']) < 2:
             parser.error("dataset must have more than one sample")
+
+        # a file is Change Detection's outputs.txt, a folder is the Differences plugin's output
+        try:
+            if analysis_output.is_dir():
+                source = DifferencesSource(analysis_output, dataset)
+            else:
+                source = ChangeDetectionSource(analysis_output)
+        except AnalysisOutputError as e:
+            parser.error(str(e))
+
         dim_string_dict = {args.x_axis: 'X axis', args.y_axis: 'Y axis', args.fixed_1: 'first fixed dimension'}
         # validate output var arguments
+        vars_to_check = []
         for arg_var in args.output_vars:
             if arg_var != 'all_changed':
                 valid = False
@@ -118,38 +131,27 @@ def read_path() -> list:
                         valid = True
                 if not valid:
                     parser.error(f'{arg_var} is not a valid output variable')
-                # validate axis assignments
-                shape = dataset[arg_var].shape
-                for key, value in dim_string_dict.items():
-                    if not is_dim_assignment_valid(len(shape), key, axis_options[3]):
-                        parser.error(f'layer assigned to {value} for output variable ({arg_var}) with no layer dimension')
-                # validate index assignments
-                upper_bound = dataset[arg_var].shape[dim_index_dict[args.fixed_1]]
-                if not is_index_assignment_valid(args.indices_1, upper_bound):
-                    parser.error(f'index ({args.indices_1[0]}) assigned to fixed_1 ({args.fixed_1}) for output variable ({arg_var}) is outside the boundaries for that dimension (0-{upper_bound-1})')
-                if len(dataset[arg_var].shape) == 4:
-                    upper_bound = dataset[arg_var].shape[dim_index_dict[args.fixed_2]]
-                    if not is_index_assignment_valid(args.indices_2, upper_bound):
-                        parser.error(f'index ({args.indices_2[0]}) assigned to fixed_2 ({args.fixed_2}) for output variable ({arg_var}) is outside the boundaries for that dimension (0-{upper_bound-1})')
-                    second_fixed_dim_index_unused = False
+                vars_to_check.append(arg_var)
         if 'all_changed' in args.output_vars:
-            #validate axis assignments
-            with open(Path(args.change_detection_outputs), "r") as file:
-                changed_output_vars = file.read().splitlines()
-            for changed_var in changed_output_vars:
-                shape = dataset[changed_var].shape
-                for key, value in dim_string_dict.items():
-                    if not is_dim_assignment_valid(len(shape), key, axis_options[3]):
-                        parser.error(f'layer assigned to {value} for output variable ({changed_var}) with no layer dimension')
-            #validate index assignments
-                upper_bound = shape[dim_index_dict[args.fixed_1]]
-                if not is_index_assignment_valid(args.indices_1, upper_bound):
-                    parser.error(f'index ({args.indices_1[0]}) assigned to fixed_1 ({args.fixed_1}) for output variable ({changed_var}) outside the boundaries for that dimension (0-{upper_bound-1})')
-                if len(shape) == 4:
-                    upper_bound = shape[dim_index_dict[args.fixed_2]]
-                    if not is_index_assignment_valid(args.indices_2, upper_bound):
-                        parser.error(f'index ({args.indices_2[0]}) assigned to fixed_2 ({args.fixed_2}) for output variable ({changed_var}) outside the boundaries for that dimension (0-{upper_bound-1})')
-                    second_fixed_dim_index_unused = False
+            for changed_var in source.changed_vars():
+                if changed_var not in dataset.variables:
+                    parser.error(f'{changed_var}, listed in {args.analysis_output}, is not in {args.netcdf4_output}')
+                vars_to_check.append(changed_var)
+        for var in vars_to_check:
+            # validate axis assignments
+            shape = dataset[var].shape
+            for key, value in dim_string_dict.items():
+                if not is_dim_assignment_valid(len(shape), key, axis_options[3]):
+                    parser.error(f'layer assigned to {value} for output variable ({var}) with no layer dimension')
+            # validate index assignments
+            upper_bound = shape[dim_index_dict[args.fixed_1]]
+            if not is_index_assignment_valid(args.indices_1, upper_bound):
+                parser.error(f'index ({args.indices_1[0]}) assigned to fixed_1 ({args.fixed_1}) for output variable ({var}) is outside the boundaries for that dimension (0-{upper_bound-1})')
+            if len(shape) == 4:
+                upper_bound = shape[dim_index_dict[args.fixed_2]]
+                if not is_index_assignment_valid(args.indices_2, upper_bound):
+                    parser.error(f'index ({args.indices_2[0]}) assigned to fixed_2 ({args.fixed_2}) for output variable ({var}) is outside the boundaries for that dimension (0-{upper_bound-1})')
+                second_fixed_dim_index_unused = False
 
     if second_fixed_dim_index_unused:
         parser.error(f'Value given to 2nd fixed dimension index but no variables require a 2nd fixed dimension')
@@ -161,7 +163,7 @@ def read_path() -> list:
 
     return [Paths(
         Path(args.netcdf4_output),
-        Path(args.change_detection_outputs),
+        analysis_output,
         Path(args.graphing_output_dir)
     ), Dim_Args(
         str(args.x_axis),
@@ -179,7 +181,7 @@ def read_path() -> list:
         list(dict.fromkeys(args.output_vars)),
         bool(args.preview),
         bool(args.confirm)
-    ), changed_model_consts]
+    ), changed_model_consts, source]
 
 
 def convert_size(size) -> tuple[float, str]:
@@ -206,27 +208,7 @@ def convert_time(time) -> tuple[float, str]:
     return time, time_unit
 
 
-def is_user_confirmed(
-    path, 
-    indexing_args, 
-    perspective_args,
-    output_vars,
-    dim_args
-):
-    graph_num = 0
-    with Dataset(path, 'r', 'NETCDF4') as ds:
-        for output_var in output_vars:
-            var_graph_num = len(perspective_args.elevation)*len(perspective_args.azimuth)*len(perspective_args.roll)
-            if -1 in indexing_args.indices_1:
-                var_graph_num *= ds[output_var].shape[dim_index_dict[dim_args.fixed_1]]
-            else:
-                var_graph_num *= len(indexing_args.indices_1)
-            if len(ds[output_var].shape) == 4:
-                if -1 in indexing_args.indices_2:
-                    var_graph_num *= ds[output_var].shape[dim_index_dict[dim_args.fixed_2]]
-                else:
-                    var_graph_num *= len(indexing_args.indices_2)
-            graph_num += var_graph_num
+def is_user_confirmed(graph_num: int) -> bool:
     space_per_graph = 0.0000812 #GB
     size, size_unit = convert_size(graph_num*space_per_graph)
     time_per_graph = 0.0878348 #seconds
@@ -236,6 +218,30 @@ def is_user_confirmed(
         return True
     else:
         return False
+
+def fixed_index_combos(source, var: str, shape: tuple, dim_args, indexing_args) -> list[tuple[int, ...]]:
+    """The fixed-dimension indices to graph var at: one tuple per graph location, holding the
+    fixed_1 index and, for variables with a layer dimension, the fixed_2 index."""
+    fixed_dims = [dim_args.fixed_1]
+    requested = [indexing_args.indices_1]
+    if len(shape) == 4:
+        fixed_dims.append(dim_args.fixed_2)
+        requested.append(indexing_args.indices_2)
+    positions = [dim_index_dict[dim] for dim in fixed_dims]
+
+    changed = source.fixed_combos(var, positions, shape)
+    if not changed:
+        print(f'Skipping {var}: it does not differ from the reference in any sample')
+        return []
+    combos = [c for c in changed if all(-1 in req or i in req for i, req in zip(c, requested))]
+
+    for k, (dim, req) in enumerate(zip(fixed_dims, requested)):
+        if -1 not in req:
+            not_graphed = sorted(set(req) - {c[k] for c in combos})
+            if not_graphed:
+                print(f'{var}: no differences from the reference at {dim} index {", ".join(map(str, not_graphed))}, so not graphed there')
+    return combos
+
 
 def format_mapped_dim_name(fixed_name: str):
     if isinstance(fixed_name, dict):
@@ -247,28 +253,34 @@ def format_mapped_dim_name(fixed_name: str):
         return str(fixed_name)
 
 def main() -> None:
-    paths, dim_args, indexing_args, perspective_args, misc_args, changed_model_consts = read_path()
+    paths, dim_args, indexing_args, perspective_args, misc_args, changed_model_consts, source = read_path()
     if not paths.graphing_output_dir.exists():
         paths.graphing_output_dir.mkdir(parents=True)
 
     if 'all_changed' in misc_args.output_vars:
-        with open(Path(paths.change_detection_outputs), "r") as file:
-            output_vars = file.read().splitlines()
-        output_vars = set(output_vars + misc_args.output_vars)
+        output_vars = set(source.changed_vars() + misc_args.output_vars)
         output_vars.remove('all_changed')
     else:
         output_vars = misc_args.output_vars
 
+    with Dataset(paths.netcdf4_output, 'r', 'NETCDF4') as ds:
+        combos_by_var = {}
+        for output_var in output_vars:
+            combos = fixed_index_combos(source, output_var, ds[output_var].shape, dim_args, indexing_args)
+            if combos:
+                combos_by_var[output_var] = combos
+
+    perspective_num = len(perspective_args.elevation)*len(perspective_args.azimuth)*len(perspective_args.roll)
+    graph_num = perspective_num*sum(len(combos) for combos in combos_by_var.values())
+
     if misc_args.confirm:
-        do_graphing_loop = False
-        if misc_args.confirm:
-            do_graphing_loop = is_user_confirmed(paths.netcdf4_output, indexing_args, perspective_args, output_vars, dim_args)
+        do_graphing_loop = is_user_confirmed(graph_num)
     else:
         do_graphing_loop = True
 
     if do_graphing_loop:
         with Dataset(paths.netcdf4_output, 'r', 'NETCDF4') as ds:
-            for output_var in output_vars:
+            for output_var, combos in combos_by_var.items():
                 dim_name_dict = {
                     'sample_index': changed_model_consts,
                     'time': f"{ds['dtime_mod'][0]} seconds per timestep" if 'dtime_mod' not in changed_model_consts.keys() else "{value of dtime_mod} seconds per timestep",
@@ -283,40 +295,21 @@ def main() -> None:
                 x_dat = AxisInfo(dim_args.x_axis, range(0, ds[output_var].shape[dim_index_dict[dim_args.x_axis]]), x_name)
                 y_dat = AxisInfo(dim_args.y_axis, range(0, ds[output_var].shape[dim_index_dict[dim_args.y_axis]]), y_name)
 
-                # create lists of indices to use for fixed dims. If shape != 4, there's no layer dim so use None for indices_2
-                if -1 in indexing_args.indices_1:
-                    indices_1 = range(0, ds[output_var].shape[dim_index_dict[dim_args.fixed_1]])
-                else:
-                    indices_1 = indexing_args.indices_1
-                if len(ds[output_var].shape) == 4:
-                    if -1 in indexing_args.indices_2:
-                        indices_2 = range(0, ds[output_var].shape[dim_index_dict[dim_args.fixed_2]])
-                    else:
-                        indices_2 = indexing_args.indices_2
-                else:
-                    indices_2 = None
+                # one combo per graph location: (fixed_1 index,) or, with a layer dim, (fixed_1 index, fixed_2 index)
+                for combo in combos:
+                    fixed_dats = [FixedDimension(dim_args.fixed_1, np.array(combo[0]), format_mapped_dim_name(fixed_1_name))]
+                    if len(combo) == 2:
+                        fixed_dats.append(FixedDimension(dim_args.fixed_2, np.array(combo[1]), format_mapped_dim_name(fixed_2_name)))
+                    locations = [f'{fixed_dat.mapped_dim_name} {fixed_dat.value}' for fixed_dat in fixed_dats]
 
-                for index_1 in indices_1:
-                    fixed_dat1 = FixedDimension(dim_args.fixed_1, np.array(index_1), format_mapped_dim_name(fixed_1_name) )
+                    dat = GraphData(output_var, x_dat, y_dat, fixed_dats)
+                    skipped_file = paths.graphing_output_dir.joinpath(dat.var_name, "masked_not_graphed.txt")
+                    dir_path = paths.graphing_output_dir.joinpath(dat.var_name, *locations)
+                    location_if_skipped = ', '.join(locations)
                     for elevation in perspective_args.elevation:
                         for azimuth in perspective_args.azimuth:
                             for roll in perspective_args.roll:
-                                
-                                # graph all the model constants and fixed dims for each output var
-                                if indices_2 is None:
-                                    dat = GraphData(output_var, x_dat, y_dat, [fixed_dat1])    
-                                    skipped_file = paths.graphing_output_dir.joinpath(dat.var_name, "masked_not_graphed.txt")
-                                    dir_path = paths.graphing_output_dir.joinpath(dat.var_name, fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value))
-                                    location_if_skipped = fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value)
-                                    graphing.graph(dir_path, skipped_file, location_if_skipped, ds, dat, elevation, azimuth, roll, misc_args.preview)
-                                else:
-                                    for index_2 in indices_2:
-                                        fixed_dat2 = FixedDimension(dim_args.fixed_2, np.array(index_2), format_mapped_dim_name(fixed_2_name))
-                                        dat = GraphData(output_var, x_dat, y_dat, [fixed_dat1, fixed_dat2])
-                                        skipped_file = paths.graphing_output_dir.joinpath(dat.var_name, "masked_not_graphed.txt")
-                                        dir_path = paths.graphing_output_dir.joinpath(dat.var_name, fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value), fixed_dat2.mapped_dim_name+' '+str(fixed_dat2.value))
-                                        location_if_skipped = fixed_dat1.mapped_dim_name+' '+str(fixed_dat1.value)+', '+fixed_dat2.mapped_dim_name+' '+str(fixed_dat2.value)
-                                        graphing.graph(dir_path, skipped_file, location_if_skipped, ds, dat, elevation, azimuth, roll, misc_args.preview)    
+                                graphing.graph(dir_path, skipped_file, location_if_skipped, ds, dat, elevation, azimuth, roll, misc_args.preview)
 
 
 if __name__ == "__main__":
