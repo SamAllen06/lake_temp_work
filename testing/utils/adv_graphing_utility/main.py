@@ -208,12 +208,13 @@ def convert_time(time) -> tuple[float, str]:
     return time, time_unit
 
 
-def is_user_confirmed(graph_num: int) -> bool:
+def is_user_confirmed(graph_num: int, masked_num: int) -> bool:
     space_per_graph = 0.0000812 #GB
     size, size_unit = convert_size(graph_num*space_per_graph)
     time_per_graph = 0.0878348 #seconds
     time, time_unit = convert_time(graph_num*time_per_graph)
-    confirmation = input("Your current presets will save %i graphs. This will be an estimated %.2f %s and take approximately %.2f %s. This assumes none of the graphs contain only masked data. Such graphs will be skipped. If you would like to continue, enter y or yes: " % (graph_num, size, size_unit, time, time_unit))
+    masked_note = f"Another {masked_num} contain only masked data and will be skipped. " if masked_num else ""
+    confirmation = input("Your current presets will save %i graphs. This will be an estimated %.2f %s and take approximately %.2f %s. %sIf you would like to continue, enter y or yes: " % (graph_num, size, size_unit, time, time_unit, masked_note))
     if confirmation == 'y' or confirmation == 'yes':
         return True
     else:
@@ -243,6 +244,22 @@ def fixed_index_combos(source, var: str, shape: tuple, dim_args, indexing_args) 
     return combos
 
 
+def count_combos_with_data(variable, combos: list[tuple[int, ...]], dim_args) -> int:
+    """How many of the combos have at least one unmasked point, matching what graphing.graph() skips."""
+    has_data = ~np.ma.getmaskarray(variable[:])
+    graphed_axes = (dim_index_dict[dim_args.x_axis], dim_index_dict[dim_args.y_axis])
+    has_data = has_data.any(axis=graphed_axes, keepdims=True)
+
+    count = 0
+    for combo in combos:
+        # the graphed axes now have length 1, so they are always indexed at 0
+        index = [0]*variable.ndim
+        for dim, i in zip((dim_args.fixed_1, dim_args.fixed_2), combo):
+            index[dim_index_dict[dim]] = i
+        count += bool(has_data[tuple(index)])
+    return count
+
+
 def format_mapped_dim_name(fixed_name: str):
     if isinstance(fixed_name, dict):
         mapped_dim_name = "("
@@ -265,16 +282,20 @@ def main() -> None:
 
     with Dataset(paths.netcdf4_output, 'r', 'NETCDF4') as ds:
         combos_by_var = {}
+        locations_with_data = 0
         for output_var in output_vars:
             combos = fixed_index_combos(source, output_var, ds[output_var].shape, dim_args, indexing_args)
             if combos:
                 combos_by_var[output_var] = combos
+                if misc_args.confirm:
+                    locations_with_data += count_combos_with_data(ds[output_var], combos, dim_args)
 
     perspective_num = len(perspective_args.elevation)*len(perspective_args.azimuth)*len(perspective_args.roll)
-    graph_num = perspective_num*sum(len(combos) for combos in combos_by_var.values())
 
     if misc_args.confirm:
-        do_graphing_loop = is_user_confirmed(graph_num)
+        graph_num = perspective_num*locations_with_data
+        masked_num = perspective_num*sum(len(combos) for combos in combos_by_var.values()) - graph_num
+        do_graphing_loop = is_user_confirmed(graph_num, masked_num)
     else:
         do_graphing_loop = True
 
